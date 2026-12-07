@@ -4,7 +4,7 @@
 interface __BaseEnv_Env {
 	OAUTH_KV: KVNamespace;
 	DB: D1Database;
-	MCP_RESOURCE: "https://overseer-hub.omaralsaed.workers.dev/mcp";
+	MCP_RESOURCE: "https://overseer-hub.<your-subdomain>.workers.dev/mcp";
 	ACCESS_CLIENT_ID: string;
 	ACCESS_CLIENT_SECRET: string;
 	ACCESS_TOKEN_URL: string;
