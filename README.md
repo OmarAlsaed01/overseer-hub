@@ -7,7 +7,7 @@
 A remote MCP server on Cloudflare Workers that stores shared facts in D1, so a fact you give one project reaches the others without you copying it.
 
 ![Type](https://img.shields.io/badge/type-remote%20MCP%20server-d97757)
-![Version](https://img.shields.io/badge/version-0.1.0-blue)
+![Version](https://img.shields.io/badge/version-0.2.0-blue)
 ![License](https://img.shields.io/badge/license-MIT-green)
 
 </div>
@@ -19,6 +19,7 @@ A remote MCP server on Cloudflare Workers that stores shared facts in D1, so a f
 Each claude.ai project keeps its own memory. When you tell one project a fact that another one needs, you end up repeating it. Overseer Hub is a small server that every project connects to as a custom connector. Projects read shared files at the start of each chat and write durable facts back, each with a reason.
 
 - **Append-only log.** Every write is a new row in D1. Nothing is updated or deleted, and the database itself refuses to, so history and rollback come built in.
+- **Keyed facts with a version check.** `set` stores the current value of a fact under a key. A read shows only the newest value, and a writer working from an old value gets a conflict instead of overwriting someone else's change.
 - **Namespaces with an access map.** Each project writes only to its own namespace and to `/shared`. Reads follow the same map.
 - **Index files list their namespace.** Reading `/<namespace>/index.md` also lists every file in it, so a project can find a file nobody told it about.
 - **No local hosting.** It runs on the Workers free plan and stays up when your PC is off.
@@ -87,12 +88,17 @@ Connectors are account-wide in claude.ai. Each project names itself on every cal
 | Tool | Does |
 |---|---|
 | `read(project, path)` | Returns a file rebuilt from its rows, each line with its source and date. Index files also list the namespace's files. |
-| `append(project, path, line, reason)` | Adds one line. Rejected with the name of the broken rule if it fails any check. |
+| `set(project, path, key, value, reason, expect, source?, review_by?)` | Sets the current value of a key. `expect` is the row you last read for that key (0 for a new key); if the key changed since, nothing is written and you get a conflict. `source=mail` marks the fact unconfirmed until it's set again without it. |
+| `append(project, path, line, reason)` | Adds one unkeyed line. Rejected with the name of the broken rule if it fails any check. |
+| `supersede(project, row, line, reason)` | Replaces one line with a new one, keeping its key. The old row stays in history. |
+| `redact(project, row, reason)` | Hides a line that should never have been stored. Its text disappears from `read` and `changes`; the row stays in the log. |
 | `changes(project, since)` | Rows after a row id or an ISO time, oldest first, limited to what the caller can read. Ends with a cursor to pass next time. |
+
+Every line a read returns ends with `(project, date, #row)`. That row id is what `set`, `supersede` and `redact` take.
 
 ### Write rules
 
-Every `append` must pass all five, in order:
+Every write passes these, in order. `set` also checks the key, `source` and `review_by`.
 
 | Rule | Check |
 |---|---|
@@ -101,6 +107,7 @@ Every `append` must pass all five, in order:
 | `path` | `/<namespace>/<name>.md`, lowercase letters, digits and hyphens, in a namespace that exists |
 | `namespace` | The caller's own namespace or `/shared` |
 | `line` | One line, not blank, at most 2,000 characters |
+| `numbers` | Nothing that looks like an account or card number, not even the last four, in the line or the reason |
 
 ### Project instruction block
 
@@ -110,20 +117,22 @@ Add this to each project's instructions, with its own name. Testing showed a sof
 >
 > The hub is where facts from other projects and Duet live. Before saying you don't know or don't have something (a date, a bill, a person, a plan), check the hub files listed in those indexes first.
 >
-> When you learn a durable fact another project or Duet may need, write it to the hub with `append` and a reason.
+> When a thread finishes or a decision lands, record the outcome in your own namespace with `set`: one key per fact, `expect` set to the row you last read (0 for a new key), and a reason.
+>
+> Never in the Hub: account or card numbers, not even the last four; health details beyond a status; anything the owner asked to keep out of a given tool or chat.
 
 ## Manage
 
 ### Add a project namespace
 
-1. In `src/rules.ts`, add the namespace to `NAMESPACES` and the project to `ACCESS` with its `read` and `write` lists. Add it to the `read` list of any project that should see it.
+1. In `src/rules.ts`, add the project to `PROJECT_NAMESPACES`. It gets read and write on its own namespace and `/shared`; Duet reads and writes every namespace.
 2. In `src/seed-data.ts`, add a generic one-line description for its `index.md`.
 3. Run the tests, deploy, then `npm run seed:remote`. The seed skips namespaces that already have an index.
 4. Paste the instruction block above into the new project.
 
 ### Undo a line
 
-There is no revert tool yet. Insert a revert row by hand. It cancels the row it names and keeps both in history:
+Use `supersede` to replace a line, or `redact` to hide one. To undo a row without replacing it, insert a revert row by hand. It cancels the row it names and keeps both in history:
 
 ```bash
 npx wrangler d1 execute overseer-hub --remote --command "INSERT INTO log (ts, project, path, op, content, reason, reverts) VALUES (strftime('%Y-%m-%dT%H:%M:%fZ','now'), 'owner', '/shared/<file>.md', 'revert', '', '<why>', <row id>)"
@@ -136,7 +145,9 @@ npx wrangler d1 execute overseer-hub --remote --command "INSERT INTO log (ts, pr
 ## ⚠️ Known gaps
 
 - Caller identity is self-declared. Any chat with the connector can claim any project name.
-- `search`, `write`, `stale`, a `revert` tool and `/_meta/access.yml` are not built yet.
+- `search`, `write`, `stale`, per-reader cursors and `/_meta/access.yml` are not built yet.
+- `redact` hides a row but doesn't remove it from storage. Removing it for good takes a one-time maintenance migration.
+- The account-number check matches common shapes. It's a backstop for the instruction line, not a guarantee.
 - Dates in output use one fixed time zone (`DISPLAY_TZ` in `src/time.ts`). Storage is UTC.
 - A Duet chat that was already open when a connector was added may not see it until its session restarts.
 - `npm install` needs `--legacy-peer-deps` on npm 10.1.
@@ -151,12 +162,12 @@ npm run dev         # local server on :8788 (needs a .dev.vars, see .dev.vars.ex
 
 | File | Purpose |
 |---|---|
-| `src/index.ts` | Worker entry, OAuth provider and the three MCP tools |
+| `src/index.ts` | Worker entry, OAuth provider and the MCP tools |
 | `src/rules.ts` | Namespaces, access map and write validation |
 | `src/fold.ts` | Rebuilds a file from its rows |
-| `src/tools/` | `read`, `append`, `changes` |
+| `src/tools/` | `read`, `append`, `set`, `supersede` and `redact` (in `edit.ts`), `changes` |
 | `src/access-handler.ts`, `src/workers-oauth-utils.ts` | Sign-in through Cloudflare Access, adapted from Cloudflare's example (MIT) |
-| `migrations/0001_log.sql` | The log table and its append-only triggers |
+| `migrations/` | The log table, its append-only triggers, and the keyed-fact columns |
 | `scripts/seed.ts` | Seeds each namespace's `index.md` |
 | `test/` | Rules, fold, tools and the bills case, with made-up data only |
 
