@@ -1,5 +1,5 @@
 import { isProject, readableNamespaces } from "../rules";
-import type { LogRow } from "../fold";
+import { ROW_COLUMNS, type LogRow } from "../fold";
 import { localDateTime } from "../time";
 
 export const CHANGES_LIMIT = 200;
@@ -36,7 +36,7 @@ export async function listChanges(db: D1Database, project: string, since: string
 	const hidden = HIDDEN_FROM_CHANGES.map(() => "?").join(", ");
 	const { results } = await db
 		.prepare(
-			`SELECT id, ts, project, path, op, content, reason, reverts FROM log
+			`SELECT ${ROW_COLUMNS} FROM log
 			 WHERE ${where} AND (${nsClause}) AND path NOT IN (${hidden}) ORDER BY id LIMIT ?`,
 		)
 		.bind(arg, ...nsArgs, ...HIDDEN_FROM_CHANGES, CHANGES_LIMIT + 1)
@@ -50,9 +50,20 @@ export async function listChanges(db: D1Database, project: string, since: string
 		.bind(...nsArgs)
 		.first<{ id: number | null }>();
 
+	// A redacted row's text never shows, even in history.
+	const redacted = new Set(
+		(await db.prepare("SELECT reverts FROM log WHERE op = 'revert' AND redact = 1").all<{ reverts: number }>()).results.map((r) => r.reverts),
+	);
+
 	const out = rows.map((r) => {
+		let op: string = r.op;
+		if (r.op === "revert") op = r.redact ? "redact" : "revert";
+		else if (r.key) op = "set";
 		const target = r.op === "revert" ? ` reverts #${r.reverts}` : "";
-		return `#${r.id} ${localDateTime(r.ts)} ${r.project} ${r.op} ${r.path}${target} | reason: ${r.reason} | ${r.content}`;
+		const key = r.key && r.op !== "revert" ? ` ${r.key}` : "";
+		const status = r.status === "unconfirmed" ? " [unconfirmed]" : "";
+		const content = redacted.has(r.id) ? "[redacted]" : r.content;
+		return `#${r.id} ${localDateTime(r.ts)} ${r.project} ${op} ${r.path}${key}${target}${status} | reason: ${r.reason} | ${content}`;
 	});
 	if (out.length === 0) out.push("No changes.");
 	// When truncated, the cursor is the last row shown, so the next call picks up the rest.

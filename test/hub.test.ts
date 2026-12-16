@@ -5,7 +5,10 @@ import { describe, expect, it } from "vitest";
 import { seedSql } from "../src/seed-data";
 import { appendLine } from "../src/tools/append";
 import { CHANGES_LIMIT, listChanges } from "../src/tools/changes";
+import { redactRow, supersedeRow } from "../src/tools/edit";
 import { readFile, READ_NOTE } from "../src/tools/read";
+import { setFact } from "../src/tools/set";
+import { NAMESPACES } from "../src/rules";
 
 const db = () => env.DB;
 const cursorOf = (text: string) => Number(/Cursor: (\d+)/.exec(text)![1]);
@@ -29,7 +32,9 @@ describe("seed", () => {
 	it("is safe to run twice", async () => {
 		for (let i = 0; i < 2; i++) for (const s of seedSql()) await db().prepare(s).run();
 		const { results } = await db().prepare("SELECT path, COUNT(*) AS n FROM log GROUP BY path").all<{ path: string; n: number }>();
-		expect(results.filter((r) => r.path.endsWith("/index.md")).map((r) => r.n)).toEqual([1, 1, 1]);
+		const idx = results.filter((r) => r.path.endsWith("/index.md"));
+		expect(idx).toHaveLength(NAMESPACES.length);
+		expect(idx.every((r) => r.n === 1)).toBe(true);
 	});
 });
 
@@ -80,7 +85,7 @@ describe("changes", () => {
 		// 9:30 PM EST on Nov 23 is 02:30 UTC on Nov 24.
 		await appendLine(db(), "duet", "/shared/late.md", "made-up late note", "testing", new Date("2026-11-24T02:30:00Z"));
 		expect((await listChanges(db(), "duet", "0")).text).toContain("2026-11-23 21:30 EST");
-		expect((await readFile(db(), "duet", "/shared/late.md")).text).toContain("(duet, 2026-11-23)");
+		expect((await readFile(db(), "duet", "/shared/late.md")).text).toContain("(duet, 2026-11-23, #");
 	});
 
 	it("caps rows and hands back a cursor that picks up the rest", async () => {
@@ -114,7 +119,7 @@ describe("bills case (fake data)", () => {
 
 		// 3. Finance follows it and gets the fact, with source and date.
 		const bills = await readFile(db(), "finance", "/shared/bills.md");
-		expect(bills.text).toMatch(/- Made-up water bill is due on the 9th \(duet, \d{4}-\d{2}-\d{2}\)/);
+		expect(bills.text).toMatch(/- Made-up water bill is due on the 9th \(duet, \d{4}-\d{2}-\d{2}, #\d+\)/);
 
 		// 4. Finance writes back.
 		await appendLine(db(), "finance", "/shared/bills.md", "Made-up water bill paid early", "user said so in Finance");
@@ -137,5 +142,120 @@ describe("auth gate", () => {
 			body: JSON.stringify({ redirect_uris: ["https://evil.example/cb"], token_endpoint_auth_method: "none" }),
 		});
 		expect(res.status).toBe(403);
+	});
+});
+
+const rowOf = (text: string) => Number(/as row (\d+)/.exec(text)![1]);
+const setArgs = (over: Partial<Parameters<typeof setFact>[1]> = {}) => ({
+	project: "career",
+	path: "/career/plans.md",
+	key: "next-step",
+	value: "Made-up step one",
+	reason: "testing",
+	expect: 0,
+	...over,
+});
+
+describe("set (keyed facts)", () => {
+	it("creates a key with expect=0, then replaces it with the right expect", async () => {
+		const a = await setFact(db(), setArgs());
+		expect(a.isError).toBe(false);
+		const b = await setFact(db(), setArgs({ value: "Made-up step two", expect: rowOf(a.text) }));
+		expect(b.isError).toBe(false);
+		const r = await readFile(db(), "career", "/career/plans.md");
+		expect(r.text).toContain("next-step: Made-up step two");
+		expect(r.text).not.toContain("Made-up step one");
+	});
+
+	it("two writers with the same expect: the second gets a conflict and changes nothing", async () => {
+		const a = await setFact(db(), setArgs({ key: "race" }));
+		const base = rowOf(a.text);
+		const [w1, w2] = await Promise.all([
+			setFact(db(), setArgs({ key: "race", value: "Made-up from writer one", expect: base })),
+			setFact(db(), setArgs({ project: "duet", key: "race", value: "Made-up from writer two", expect: base })),
+		]);
+		const results = [w1, w2];
+		expect(results.filter((r) => !r.isError)).toHaveLength(1);
+		const loser = results.find((r) => r.isError)!;
+		expect(loser.text).toContain("Conflict (expect)");
+		expect(loser.text).not.toContain("Made-up from writer");
+		const r = await readFile(db(), "career", "/career/plans.md");
+		expect(r.text.match(/race:/g)).toHaveLength(1);
+	});
+
+	it("a stale expect is a conflict that names the current row", async () => {
+		const a = await setFact(db(), setArgs({ key: "stale" }));
+		await setFact(db(), setArgs({ key: "stale", value: "Made-up newer", expect: rowOf(a.text) }));
+		const late = await setFact(db(), setArgs({ key: "stale", value: "Made-up late", expect: rowOf(a.text) }));
+		expect(late.isError).toBe(true);
+		expect(late.text).toMatch(/Current is row \d+ by career/);
+	});
+
+	it("expect=0 on a key that exists is a conflict", async () => {
+		await setFact(db(), setArgs({ key: "dup" }));
+		expect((await setFact(db(), setArgs({ key: "dup" }))).text).toContain("Conflict (expect)");
+	});
+
+	it("mail facts stay unconfirmed until set again without mail", async () => {
+		const start = cursorOf((await listChanges(db(), "career", "0")).text);
+		const a = await setFact(db(), setArgs({ project: "duet", key: "from-mail", source: "mail" }));
+		expect(a.text).toContain("unconfirmed");
+		let r = await readFile(db(), "career", "/career/plans.md");
+		expect(r.text).toMatch(/from-mail: .*\[unconfirmed, from mail\]/);
+		await setFact(db(), setArgs({ key: "from-mail", expect: rowOf(a.text) }));
+		r = await readFile(db(), "career", "/career/plans.md");
+		expect(r.text).not.toContain("unconfirmed");
+		const ch = await listChanges(db(), "career", String(start));
+		expect(ch.text).toMatch(/duet set \/career\/plans\.md from-mail \[unconfirmed\]/);
+	});
+
+	it("refuses another project's namespace and account numbers", async () => {
+		expect((await setFact(db(), setArgs({ path: "/finance/plans.md" }))).text).toContain("Rejected (namespace)");
+		expect((await setFact(db(), setArgs({ value: "Card ending in 1234" }))).text).toContain("Rejected (numbers)");
+	});
+});
+
+describe("redact and supersede", () => {
+	it("redact hides a line from read and its text from changes, and the row stays", async () => {
+		const start = cursorOf((await listChanges(db(), "duet", "0")).text);
+		const a = await appendLine(db(), "duet", "/shared/oops.md", "Made-up line to hide", "testing");
+		const id = rowOf(a.text);
+		const r = await redactRow(db(), "duet", id, "broke the no-numbers rule");
+		expect(r.isError).toBe(false);
+		expect((await readFile(db(), "duet", "/shared/oops.md")).text).not.toContain("Made-up line to hide");
+		const ch = await listChanges(db(), "duet", String(start));
+		expect(ch.text).not.toContain("Made-up line to hide");
+		expect(ch.text).toContain(`#${id} `);
+		expect(ch.text).toContain("[redacted]");
+		expect(ch.text).toMatch(new RegExp(`redact /shared/oops\\.md reverts #${id}`));
+		const stored = await db().prepare("SELECT COUNT(*) AS n FROM log WHERE id = ?").bind(id).first<{ n: number }>();
+		expect(stored!.n).toBe(1);
+	});
+
+	it("redact needs write access to the row's path and refuses twice", async () => {
+		const a = await appendLine(db(), "duet", "/duet/own.md", "Made-up duet note", "testing");
+		const id = rowOf(a.text);
+		expect((await redactRow(db(), "finance", id, "r")).text).toContain("Rejected (namespace)");
+		expect((await redactRow(db(), "duet", id, "r")).isError).toBe(false);
+		expect((await redactRow(db(), "duet", id, "r")).text).toContain("already replaced or redacted");
+		expect((await redactRow(db(), "duet", 999999, "r")).text).toContain("no row");
+	});
+
+	it("supersede replaces one line, keeps its key, and only once", async () => {
+		const a = await setFact(db(), setArgs({ key: "plan", value: "Made-up plan A" }));
+		const id = rowOf(a.text);
+		const s = await supersedeRow(db(), "career", id, "Made-up plan B", "changed my mind");
+		expect(s.isError).toBe(false);
+		const r = await readFile(db(), "career", "/career/plans.md");
+		expect(r.text).toContain("plan: Made-up plan B");
+		expect(r.text).not.toContain("Made-up plan A");
+		const again = await supersedeRow(db(), "career", id, "Made-up plan C", "again");
+		expect(again.isError).toBe(true);
+		expect((await readFile(db(), "career", "/career/plans.md")).text).not.toContain("plan C");
+	});
+
+	it("supersede checks the new line for account numbers", async () => {
+		const a = await appendLine(db(), "duet", "/shared/x2.md", "Made-up line", "testing");
+		expect((await supersedeRow(db(), "duet", rowOf(a.text), "Paid from checking (1234)", "r")).text).toContain("Rejected (numbers)");
 	});
 });
