@@ -18,6 +18,8 @@ export default defineConfig(async () => {
 						ACCESS_JWKS_URL: "https://example.invalid/jwks",
 						COOKIE_ENCRYPTION_KEY: "0".repeat(64),
 						ALLOWED_EMAIL: "owner@example.com",
+						// wrangler.jsonc holds a placeholder URL; tests need a real-looking one.
+						MCP_RESOURCE: "https://hub.test/mcp",
 					},
 				},
 			}),

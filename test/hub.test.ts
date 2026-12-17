@@ -4,7 +4,8 @@ import { exports } from "cloudflare:workers";
 import { describe, expect, it } from "vitest";
 import { seedSql } from "../src/seed-data";
 import { appendLine } from "../src/tools/append";
-import { CHANGES_LIMIT, listChanges } from "../src/tools/changes";
+import { CHANGES_LIMIT, listChanges, saveCursor, savedCursor } from "../src/tools/changes";
+import { listStale } from "../src/tools/stale";
 import { redactRow, supersedeRow } from "../src/tools/edit";
 import { readFile, READ_NOTE } from "../src/tools/read";
 import { setFact } from "../src/tools/set";
@@ -257,5 +258,69 @@ describe("redact and supersede", () => {
 	it("supersede checks the new line for account numbers", async () => {
 		const a = await appendLine(db(), "duet", "/shared/x2.md", "Made-up line", "testing");
 		expect((await supersedeRow(db(), "duet", rowOf(a.text), "Paid from checking (1234)", "r")).text).toContain("Rejected (numbers)");
+	});
+});
+
+describe("saved cursors", () => {
+	it("starts at 0, saves, and picks up only newer rows", async () => {
+		expect(await savedCursor(db(), "food")).toBe(0);
+		const first = await listChanges(db(), "food", "saved");
+		expect(first.text).toContain("From saved cursor 0.");
+		const c = cursorOf(first.text);
+		expect((await saveCursor(db(), "food", c)).isError).toBe(false);
+		await setFact(db(), setArgs({ project: "food", path: "/food/plans.md", key: "after-save", value: "Made-up new fact" }));
+		const next = await listChanges(db(), "food", "saved");
+		expect(next.text).toContain(`From saved cursor ${c}.`);
+		expect(next.text).toContain("after-save");
+		expect(next.text).not.toContain("/food/cursor.md");
+	});
+
+	it("each reader keeps its own cursor, and cursor rows never show as news", async () => {
+		const max = cursorOf((await listChanges(db(), "duet", "0")).text);
+		await saveCursor(db(), "tech", max);
+		expect(await savedCursor(db(), "tech")).toBe(max);
+		expect(await savedCursor(db(), "style")).toBe(0);
+		const ch = await listChanges(db(), "duet", "0");
+		expect(ch.text).not.toMatch(/\/(tech|food)\/cursor\.md/);
+	});
+
+	it("refuses a cursor past the newest row or behind the saved one", async () => {
+		const max = (await db().prepare("SELECT MAX(id) AS id FROM log").first<{ id: number }>())!.id;
+		expect((await saveCursor(db(), "health", max + 1000)).text).toContain("past the newest row");
+		await saveCursor(db(), "health", max);
+		expect((await saveCursor(db(), "health", 1)).text).toContain("behind the saved cursor");
+	});
+
+	it("still reads Duet's older unkeyed cursor lines", async () => {
+		await appendLine(db(), "duet", "/duet/cursor.md", "5", "digest cursor");
+		expect(await savedCursor(db(), "duet")).toBe(5);
+	});
+});
+
+describe("stale", () => {
+	it("flags a passed review date and old unconfirmed mail facts, not fresh ones", async () => {
+		const now = new Date("2031-06-15T12:00:00Z");
+		const ws = (over: Record<string, unknown>) => setArgs({ project: "workshop", path: "/workshop/facts.md", ...over });
+		await setFact(db(), ws({ key: "past-review", review_by: "2031-06-01" }), now);
+		await setFact(db(), ws({ key: "future-review", review_by: "2031-12-01" }), now);
+		await setFact(db(), ws({ project: "duet", key: "old-mail", source: "mail" }), new Date("2031-06-01T12:00:00Z"));
+		await setFact(db(), ws({ project: "duet", key: "new-mail", source: "mail" }), new Date("2031-06-14T12:00:00Z"));
+		const r = await listStale(db(), "workshop", now);
+		expect(r.text).toContain("past-review");
+		expect(r.text).toContain("review by 2031-06-01 has passed");
+		expect(r.text).toContain("old-mail");
+		expect(r.text).toContain("unconfirmed for over 7 days");
+		expect(r.text).not.toContain("future-review");
+		expect(r.text).not.toContain("new-mail");
+	});
+
+	it("ignores a fact once it is set again without a review date, and only shows readable namespaces", async () => {
+		const now = new Date("2031-06-15T12:00:00Z");
+		const a = await setFact(db(), setArgs({ project: "tech", path: "/tech/facts.md", key: "fixed", review_by: "2031-01-01" }), now);
+		await setFact(db(), setArgs({ project: "tech", path: "/tech/facts.md", key: "fixed", expect: rowOf(a.text) }), now);
+		expect((await listStale(db(), "tech", now)).text).not.toContain("fixed");
+		await setFact(db(), setArgs({ project: "tech", path: "/tech/facts.md", key: "tech-only", review_by: "2031-01-01" }), now);
+		expect((await listStale(db(), "career", now)).text).not.toContain("tech-only");
+		expect((await listStale(db(), "duet", now)).text).toContain("tech-only");
 	});
 });
