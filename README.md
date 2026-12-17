@@ -7,7 +7,7 @@
 A remote MCP server on Cloudflare Workers that stores shared facts in D1, so a fact you give one project reaches the others without you copying it.
 
 ![Type](https://img.shields.io/badge/type-remote%20MCP%20server-d97757)
-![Version](https://img.shields.io/badge/version-0.2.0-blue)
+![Version](https://img.shields.io/badge/version-0.3.0-blue)
 ![License](https://img.shields.io/badge/license-MIT-green)
 
 </div>
@@ -92,7 +92,9 @@ Connectors are account-wide in claude.ai. Each project names itself on every cal
 | `append(project, path, line, reason)` | Adds one unkeyed line. Rejected with the name of the broken rule if it fails any check. |
 | `supersede(project, row, line, reason)` | Replaces one line with a new one, keeping its key. The old row stays in history. |
 | `redact(project, row, reason)` | Hides a line that should never have been stored. Its text disappears from `read` and `changes`; the row stays in the log. |
-| `changes(project, since)` | Rows after a row id or an ISO time, oldest first, limited to what the caller can read. Ends with a cursor to pass next time. |
+| `changes(project, since)` | Rows after a row id, an ISO time, or `saved` (the caller's saved cursor), oldest first, limited to what the caller can read. Ends with a cursor. |
+| `save_cursor(project, cursor)` | Saves where the caller got to, after acting on the rows, so `changes` with `saved` starts there next time. Each project keeps its own. |
+| `stale(project)` | Keyed facts the caller can read that are past their `review_by` date, or from mail and still unconfirmed after 7 days. |
 
 Every line a read returns ends with `(project, date, #row)`. That row id is what `set`, `supersede` and `redact` take.
 
@@ -145,7 +147,7 @@ npx wrangler d1 execute overseer-hub --remote --command "INSERT INTO log (ts, pr
 ## ⚠️ Known gaps
 
 - Caller identity is self-declared. Any chat with the connector can claim any project name.
-- `search`, `write`, `stale`, per-reader cursors and `/_meta/access.yml` are not built yet.
+- `search`, `write` and `/_meta/access.yml` are not built yet.
 - `redact` hides a row but doesn't remove it from storage. Removing it for good takes a one-time maintenance migration.
 - The account-number check matches common shapes. It's a backstop for the instruction line, not a guarantee.
 - Dates in output use one fixed time zone (`DISPLAY_TZ` in `src/time.ts`). Storage is UTC.
@@ -165,7 +167,7 @@ npm run dev         # local server on :8788 (needs a .dev.vars, see .dev.vars.ex
 | `src/index.ts` | Worker entry, OAuth provider and the MCP tools |
 | `src/rules.ts` | Namespaces, access map and write validation |
 | `src/fold.ts` | Rebuilds a file from its rows |
-| `src/tools/` | `read`, `append`, `set`, `supersede` and `redact` (in `edit.ts`), `changes` |
+| `src/tools/` | `read`, `append`, `set`, `supersede` and `redact` (in `edit.ts`), `changes` and `save_cursor`, `stale` |
 | `src/access-handler.ts`, `src/workers-oauth-utils.ts` | Sign-in through Cloudflare Access, adapted from Cloudflare's example (MIT) |
 | `migrations/` | The log table, its append-only triggers, and the keyed-fact columns |
 | `scripts/seed.ts` | Seeds each namespace's `index.md` |

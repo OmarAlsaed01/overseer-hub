@@ -10,10 +10,11 @@ import { z } from "zod";
 import { handleAccessRequest } from "./access-handler";
 import { ACCESS, SOURCES } from "./rules";
 import { appendLine } from "./tools/append";
-import { listChanges } from "./tools/changes";
+import { listChanges, saveCursor } from "./tools/changes";
 import { redactRow, supersedeRow } from "./tools/edit";
 import { readFile } from "./tools/read";
 import { setFact } from "./tools/set";
+import { listStale } from "./tools/stale";
 import type { Props } from "./workers-oauth-utils";
 
 // claude.ai's OAuth callbacks. Dynamic registration with any other redirect is refused.
@@ -50,7 +51,7 @@ function log(fields: Record<string, unknown>) {
 }
 
 function createServer(db: D1Database) {
-	const server = new McpServer({ name: "Overseer Hub", version: "0.2.0" }, { instructions: INSTRUCTIONS });
+	const server = new McpServer({ name: "Overseer Hub", version: "0.3.0" }, { instructions: INSTRUCTIONS });
 
 	server.registerTool(
 		"read",
@@ -159,13 +160,43 @@ function createServer(db: D1Database) {
 		"changes",
 		{
 			description:
-				"List hub changes after a row id (e.g. 42) or an ISO time, oldest first, with project, path, op and reason. Ends with a cursor to pass next time.",
-			inputSchema: z.object({ project: projectArg, since: z.string().describe("A row id like 42, or an ISO time") }),
+				"List hub changes after a row id (e.g. 42), an ISO time, or \"saved\" (your saved cursor), oldest first, with project, path, op and reason. " +
+				"Ends with a cursor. After acting on the rows, call save_cursor with it so the next run starts there.",
+			inputSchema: z.object({ project: projectArg, since: z.string().describe('A row id like 42, an ISO time, or "saved"') }),
 			annotations: { readOnlyHint: true, openWorldHint: false },
 		},
 		async ({ project, since }) => {
 			const r = await listChanges(db, project, since);
 			log({ tool: "changes", project, ok: !r.isError });
+			return result(r);
+		},
+	);
+
+	server.registerTool(
+		"save_cursor",
+		{
+			description: "Save where you got to in changes (the Cursor it returned), so changes with since=\"saved\" starts there next time.",
+			inputSchema: z.object({ project: projectArg, cursor: z.number().int().describe("The Cursor value changes returned") }),
+			annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+		},
+		async ({ project, cursor }) => {
+			const r = await saveCursor(db, project, cursor);
+			log({ tool: "save_cursor", project, ok: !r.isError });
+			return result(r);
+		},
+	);
+
+	server.registerTool(
+		"stale",
+		{
+			description:
+				"List keyed facts you can read that need a look: past their review_by date, or from mail and still unconfirmed after 7 days.",
+			inputSchema: z.object({ project: projectArg }),
+			annotations: { readOnlyHint: true, openWorldHint: false },
+		},
+		async ({ project }) => {
+			const r = await listStale(db, project);
+			log({ tool: "stale", project, ok: !r.isError });
 			return result(r);
 		},
 	);
